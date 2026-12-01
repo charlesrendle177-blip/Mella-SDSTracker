@@ -1740,7 +1740,7 @@
         // already present" case, this handles the reverse ordering.
         if (item.outcome === 'booked' && item.startDate &&
             (item.role !== 'site' || item.interviewOutcome === 'passed')) {
-          sequence_scheduleOfferMessages(item);
+          sequence_offerSoon(id);
         }
       }
     }
@@ -1760,6 +1760,7 @@
       const items = candidates_get();
       const item = items.find(i => i.id === id);
       if (!item) return;
+      if (item.outcome === 'booked' && value !== 'booked') sequence_cancelOffer(item);
       item.outcome = value;
       item.outcomeDate = todayISO();
       candidates_save(items);
@@ -2035,6 +2036,7 @@
       if (!item) return;
       if (!confirm('Archive ' + (item.name || 'this candidate') + '? They will move to the Vault and drop off the Pipeline board.')) return;
       item.archived = true;
+      Object.keys(SEQUENCES_DEFAULTS).forEach(t => sequence_cancel(id, t));
       candidates_save(items);
       candidates_render();
       vault_render();
@@ -2082,6 +2084,7 @@
       const items = candidates_get();
       const item = items.find(i => i.id === id);
       if (!confirm('Permanently delete ' + (item ? item.name || 'this candidate' : 'this candidate') + '? This cannot be undone.')) return;
+      Object.keys(SEQUENCES_DEFAULTS).forEach(t => sequence_cancel(id, t));
       candidates_save(items.filter(i => i.id !== id));
       candidates_render();
       vault_render();
@@ -2509,6 +2512,7 @@
       // how long the CURRENT outcome has actually been set.
       item.outcomeDate = todayISO();
       candidates_save(items);
+      if (item.outcome !== 'booked' && item.offerSequenceAnchor) { sequence_cancelOffer(item); candidates_save(items); }
       if (item.noAnswerActive) candidate_clearNoAnswer(item.id);
 
       if (columnKey === 'interview-booked') sequence_scheduleInterviewMessages(item);
@@ -3980,11 +3984,11 @@
     // an interview date, log a repeat no-answer) reschedules instead of
     // duplicating messages.
     function sequence_cancel(candidateId, sequenceType) {
-      if (!sb) return;
-      sb.from('scheduled_messages')
+      if (!sb) return Promise.resolve();
+      return sb.from('scheduled_messages')
         .update({ status: 'cancelled' })
         .eq('candidate_id', candidateId).eq('sequence_type', sequenceType).eq('status', 'pending')
-        .then(({ error }) => { if (error) console.warn('sequence_cancel (scheduled_messages not set up yet?)', error.message); });
+        .then(({ error }) => { if (error) { console.warn('sequence_cancel', error.message); showToast('⚠ A queued text could not be cancelled: ' + error.message); return false; } return true; });
     }
 
     // Shared by every sequence_schedule*() below: cancels prior pending rows
@@ -3994,49 +3998,58 @@
     // "now") step is also fired immediately via the send-messages Edge
     // Function rather than waiting for the next cron tick — a no-op today
     // (network error, swallowed) until that function is deployed.
-    function sequence_schedule(item, types, anchor) {
-      if (!sb) return;
+    // Returns true only if every row was queued.
+    async function sequence_schedule(item, types, anchor) {
+      if (!sb) return false;
       const to_number = phone_toE164(item.mobile);
-      if (!to_number) { showToast('⚠ ' + (item.name || 'This candidate') + '’s mobile number doesn’t look valid — sequence not scheduled.'); return; }
+      if (!to_number) { showToast('⚠ ' + (item.name || 'This candidate') + '’s mobile number doesn’t look valid — sequence not scheduled.'); return false; }
 
       const seqs = sequences_get();
-      for (const type of types) sequence_cancel(item.id, type);
+      // Must finish before the insert, or it can cancel the new rows.
+      for (const type of types) { if ((await sequence_cancel(item.id, type)) === false) return false; }
 
       const rows = [];
       for (const type of types) {
         const seq = seqs[type];
         if (!seq) continue;
         seq.steps.forEach(step => {
+          const due = anchor.getTime() + step.offsetHours * 3600000;
+          // A reminder whose moment has passed must not go out late.
+          if (/reminder|attendance_check/.test(type) && due < Date.now()) return;
           rows.push({
             candidate_id: item.id,
             role: item.role,
             sequence_type: type,
             message_body: sequences_resolveTemplate(step.template, item),
             to_number,
-            scheduled_for: new Date(anchor.getTime() + step.offsetHours * 3600000).toISOString(),
+            scheduled_for: new Date(due).toISOString(),
             status: 'pending'
           });
         });
       }
-      if (!rows.length) return;
+      if (!rows.length) return true;
 
-      sb.from('scheduled_messages').insert(rows).select('id, scheduled_for')
+      return sb.from('scheduled_messages').insert(rows).select('id, scheduled_for')
         .then(({ data, error }) => {
-          if (error) { console.warn('sequence_schedule (scheduled_messages not set up yet?)', error.message); return; }
+          if (error) { console.warn('sequence_schedule', error.message); showToast('⚠ Text NOT queued: ' + error.message); return false; }
           const now = Date.now();
           (data || []).forEach(row => {
             if (new Date(row.scheduled_for).getTime() <= now) {
-              sb.functions.invoke('send-messages', { body: { mode: 'immediate', id: row.id } }).catch(() => {});
+              sb.functions.invoke('send-messages', { body: { mode: 'immediate', id: row.id } })
+                .then(({ data: d, error: e }) => { if (e || !d || !d.ok) showToast('⚠ Text not sent: ' + ((d && d.error) || (e && e.message) || 'unknown error')); if (openDetailId === item.id) messages_render(item.id); })
+                .catch(() => showToast('⚠ Text not sent: could not reach the sender'));
             }
           });
           if (openDetailId === item.id) messages_render(item.id);
+          return true;
         });
     }
 
     function sequence_scheduleInterviewMessages(item) {
       if (!item.interviewDate) return;
       const anchor = new Date(item.interviewDate + 'T' + (item.interviewTime || '09:00') + ':00');
-      sequence_schedule(item, ['interview_confirmation', 'interview_reminder'], anchor);
+      sequence_schedule(item, ['interview_confirmation'], new Date());
+      sequence_schedule(item, ['interview_reminder'], anchor);
     }
 
     function sequence_scheduleNoAnswerMessages(item) {
@@ -4055,8 +4068,32 @@
     // text. Guarded by comparing against the anchor last actually
     // scheduled for — only a genuine change to the shift date/time
     // re-fires it.
+    // Date inputs fire while still being typed; wait for a settled value
+    // so a half-entered date never texts anyone.
+    const offerTimers = {};
+    function sequence_offerSoon(id) {
+      clearTimeout(offerTimers[id]);
+      offerTimers[id] = setTimeout(() => sequence_offerFlush(id), 4000);
+    }
+    function sequence_offerFlush(id) {
+      if (!offerTimers[id]) return;
+      clearTimeout(offerTimers[id]); delete offerTimers[id];
+      const item = candidates_get().find(i => i.id === id);
+      if (item && item.outcome === 'booked' && item.startDate &&
+          (item.role !== 'site' || item.interviewOutcome === 'passed')) sequence_scheduleOfferMessages(item);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') Object.keys(offerTimers).forEach(sequence_offerFlush);
+    });
+
+    // No longer booked: their queued start-date texts must not go out.
+    function sequence_cancelOffer(item) {
+      ['offer_confirmation', 'start_reminder', 'attendance_check'].forEach(t => sequence_cancel(item.id, t));
+      item.offerSequenceAnchor = '';
+    }
+
     function sequence_scheduleOfferMessages(item) {
-      if (!item.startDate) return;
+      if (!item.startDate || item.startDate < todayISO()) return;
       const anchorKey = item.startDate + 'T' + (item.startTime || '09:00');
       const items = candidates_get();
       const stored = items.find(i => i.id === item.id);
@@ -4067,7 +4104,13 @@
       // are both anchored to the shift date/time itself, not "now" — one
       // lands the day before (offsetHours: -24), the other after the shift
       // has had time to run (offsetHours: 9, i.e. end of a typical shift).
-      sequence_schedule(item, ['offer_confirmation'], new Date());
+      sequence_schedule(item, ['offer_confirmation'], new Date()).then(ok => {
+        if (ok) return;
+        // Not queued: forget the anchor so saving again retries.
+        const all = candidates_get();
+        const c = all.find(i => i.id === item.id);
+        if (c && c.offerSequenceAnchor === anchorKey) { c.offerSequenceAnchor = ''; candidates_save(all); }
+      });
       const shiftStart = new Date(anchorKey + ':00');
       sequence_schedule(item, ['start_reminder'], shiftStart);
       sequence_schedule(item, ['attendance_check'], shiftStart);
