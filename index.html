@@ -2071,6 +2071,9 @@
       let changed = false;
       items.forEach(c => {
         if (c.archived || c.outcome !== 'booked' || !c.outcomeDate) return;
+        // Not started yet (or starting today/yesterday): texts may still be queued.
+        const startTime = c.startDate ? new Date(c.startDate).getTime() : NaN;
+        if (!isNaN(startTime) && startTime > Date.now() - 2 * 24 * 60 * 60 * 1000) return;
         const outcomeTime = new Date(c.outcomeDate).getTime();
         if (!isNaN(outcomeTime) && outcomeTime <= cutoff) { c.archived = true; changed = true; }
       });
@@ -3162,7 +3165,7 @@
 
       const preferNonEmpty = ['mobile', 'email', 'cvLocation', 'fitRating', 'fitNotes',
         'startDate', 'startTime', 'interviewDate', 'interviewTime', 'interviewOutcomeDate',
-        'outcomeDate', 'attendance', 'attendanceDate', 'cvFile', 'interviewOutcome'];
+        'outcomeDate', 'attendance', 'attendanceDate', 'cvFile', 'interviewOutcome', 'offerSequenceAnchor'];
       preferNonEmpty.forEach(field => {
         const withValue = sorted.find(c => c[field]);
         if (withValue) merged[field] = withValue[field];
@@ -3213,6 +3216,7 @@
       });
       const kept = items.filter(c => !idsToRemove.has(c.id));
       candidates_save([...mergedRecords, ...kept]);
+      groups.forEach((g, i) => sequence_moveQueued(g.map(c => c.id), mergedRecords[i].id));
       candidates_render();
       vault_render();
       showToast(mergedRecords.length + ' duplicate group(s) merged');
@@ -3983,6 +3987,26 @@
     // before inserting anything fresh, so re-triggering a sequence (edit
     // an interview date, log a repeat no-answer) reschedules instead of
     // duplicating messages.
+    // After a merge, the surviving record takes over the copies' queued texts,
+    // so later edits can still cancel them. Same text queued twice: keep one.
+    async function sequence_moveQueued(ids, keepId) {
+      if (!sb) return;
+      const { data, error } = await sb.from('scheduled_messages').select('id,candidate_id,sequence_type,scheduled_for')
+        .in('candidate_id', ids).eq('status', 'pending');
+      let failed = !!error;
+      const seen = new Set();
+      const rows = (data || []).slice().sort((a, b) => (b.candidate_id === keepId) - (a.candidate_id === keepId));
+      for (const m of rows) {
+        const key = m.sequence_type + '|' + m.scheduled_for;
+        const patch = seen.has(key) ? { status: 'cancelled' } : m.candidate_id !== keepId ? { candidate_id: keepId } : null;
+        seen.add(key);
+        if (!patch) continue;
+        const res = await sb.from('scheduled_messages').update(patch).eq('id', m.id).eq('status', 'pending');
+        if (res.error) failed = true;
+      }
+      if (failed) showToast('⚠ Merged, but their queued texts could not be updated - check them');
+    }
+
     function sequence_cancel(candidateId, sequenceType) {
       if (!sb) return Promise.resolve();
       return sb.from('scheduled_messages')
