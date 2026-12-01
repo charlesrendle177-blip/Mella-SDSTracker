@@ -1,4 +1,4 @@
-const CACHE = 'mella-pipeline-v1'; // bump this string to force a hard refresh on all clients
+const CACHE = 'mella-pipeline-v2'; // bump this string to force a hard refresh on all clients
 
 self.addEventListener('install', () => self.skipWaiting());
 

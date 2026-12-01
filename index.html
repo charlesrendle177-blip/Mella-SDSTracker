@@ -1609,6 +1609,7 @@
       try {
         const items = candidates_normalize(JSON.parse(raw || '[]'));
         candidatesMemCache = items;
+        if (candidatesStamp === null) candidates_setBase(items);
         return items;
       } catch (err) {
         console.error('candidates_get: stored data unreadable, returning empty list', err);
@@ -1617,7 +1618,7 @@
         // is a safety net for manual recovery, not a history log) so "the
         // list looks empty" doesn't also mean "the data is actually gone".
         if (raw) { try { localStorage.setItem(CANDIDATES_KEY + '_corrupted_backup', raw); } catch {} }
-        return [];
+        return (candidatesMemCache = []);
       }
     }
 
@@ -1647,20 +1648,85 @@
     // pagehide handlers below whenever the page is about to go away.
     let candidatesSaveTimer = null;
     let candidatesStorageWarned = false;
-    function candidates_flushSave() {
+    // Saving is a three-way merge: candidatesBase is what the server last gave
+    // us, so only what THIS device changed is written over newer server data.
+    // Nothing is written until the list has loaded once.
+    let candidatesBase = new Map(), candidatesStamp = null, candidatesDirty = 0, candidatesSaving = false;
+    function candidates_setBase(items) { candidatesBase = new Map(items.map(c => [c.id, JSON.stringify(c)])); }
+    function candidates_merge(remote, local) {
+      const localById = new Map(local.map(c => [c.id, c]));
+      const remoteIds = new Set(remote.map(c => c.id));
+      const out = [];
+      local.forEach(c => {
+        if (remoteIds.has(c.id)) return;
+        const b = candidatesBase.get(c.id);
+        if (b === undefined || b !== JSON.stringify(c)) out.push(c); // added or edited here
+      });
+      remote.forEach(rc => {
+        const lc = localById.get(rc.id), b = candidatesBase.get(rc.id);
+        if (!lc) { if (b === undefined) out.push(rc); return; } // absent + known = removed here
+        if (b === undefined || b === JSON.stringify(lc)) { out.push(b === undefined ? { ...rc, ...lc } : rc); return; }
+        const base = JSON.parse(b), m = { ...rc };
+        Object.keys(lc).forEach(k => { if (JSON.stringify(lc[k]) !== JSON.stringify(base[k])) m[k] = lc[k]; });
+        out.push(m);
+      });
+      return out;
+    }
+    function candidates_acceptRemote(value, stamp) {
+      const remote = candidates_normalize(JSON.parse(JSON.stringify(value)));
+      const next = candidatesDirty ? candidates_merge(remote, candidates_get()) : remote;
+      candidates_setBase(remote);
+      candidatesStamp = stamp;
+      candidatesMemCache = next;
+      try { localStorage.setItem(CANDIDATES_KEY, JSON.stringify(next)); } catch (err) { console.error('cache write failed', err); }
+    }
+    function candidates_saveFailed(msg) {
+      console.error('candidate save failed:', msg);
+      showToast('⚠ NOT SAVED YET - keep this page open, trying again');
+      clearTimeout(candidatesSaveTimer);
+      candidatesSaveTimer = setTimeout(candidates_flushSave, 5000);
+    }
+    async function candidates_flushSave() {
       clearTimeout(candidatesSaveTimer);
       candidatesSaveTimer = null;
-      if (!sb || !candidatesMemCache) return;
-      // Read from the in-memory cache, NOT localStorage — if the localStorage
-      // write in candidates_save() failed (quota exceeded), localStorage
-      // still holds the OLD value. The in-memory cache is the only thing
-      // guaranteed to reflect what was actually just saved.
-      sb.from('hub_data')
-        .upsert({ key: CANDIDATES_KEY, value: candidatesMemCache, updated_at: new Date().toISOString() }, { onConflict: 'key' })
-        .then(() => {});
+      if (!sb || !candidatesDirty || candidatesSaving) return;
+      candidatesSaving = true;
+      let problem = '', refresh = false;
+      try {
+        for (let tries = 0; tries < 4; tries++) {
+          if (candidatesStamp !== null) {
+            const sent = candidatesDirty, snap = JSON.stringify(candidates_get());
+            const stamp = new Date().toISOString();
+            const { data, error } = await sb.from('hub_data')
+              .update({ value: JSON.parse(snap), updated_at: stamp })
+              .eq('key', CANDIDATES_KEY).eq('updated_at', candidatesStamp).select('updated_at');
+            if (error) { problem = error.message || 'save refused'; break; }
+            if (data && data.length) {
+              candidatesStamp = data[0].updated_at;
+              candidates_setBase(JSON.parse(snap));
+              if (candidatesDirty === sent) candidatesDirty = 0;
+              problem = '';
+              break;
+            }
+          }
+          // Not loaded yet, or someone else saved first: take theirs, merge, retry.
+          problem = 'list changed elsewhere';
+          const { data: rows, error: loadErr } = await sb.from('hub_data').select('value, updated_at').eq('key', CANDIDATES_KEY);
+          if (loadErr || !rows || !rows.length) { problem = 'list not loaded'; break; }
+          candidates_acceptRemote(rows[0].value, rows[0].updated_at);
+          refresh = true;
+        }
+      } catch (err) { problem = String(err); }
+      candidatesSaving = false;
+      if (refresh && !isEditingField()) renderAll();
+      if (problem) candidates_saveFailed(problem);
+      else if (candidatesDirty) candidatesSaveTimer = setTimeout(candidates_flushSave, 500);
     }
+    window.addEventListener('beforeunload', e => { if (candidatesDirty) { e.preventDefault(); e.returnValue = ''; } });
+
     function candidates_save(items) {
       candidatesMemCache = items;
+      candidatesDirty++;
       try {
         localStorage.setItem(CANDIDATES_KEY, JSON.stringify(items));
       } catch (err) {
@@ -4201,35 +4267,47 @@
     // an incoming sync would silently fail to show up because
     // candidates_get() keeps serving its last in-memory snapshot regardless
     // of what localStorage now holds (or failed to).
-    function applyRemoteValue(key, value) {
+    function applyRemoteValue(key, value, stamp) {
+      if (value === undefined || value === null) return; // too big for live sync: never treat as empty
+      if (key === CANDIDATES_KEY) {
+        if (!Array.isArray(value)) return;
+        candidates_acceptRemote(value, stamp);
+        safeCall('candidates_autoArchiveStale', candidates_autoArchiveStale);
+        return;
+      }
       const raw = typeof value === 'string' ? value : JSON.stringify(value);
       try {
         localStorage.setItem(key, raw);
       } catch (err) {
         console.error('applyRemoteValue: localStorage write failed for', key, err);
       }
-      if (key === CANDIDATES_KEY) {
-        try { candidatesMemCache = candidates_normalize(JSON.parse(raw)); } catch { candidatesMemCache = null; }
-        safeCall('candidates_autoArchiveStale', candidates_autoArchiveStale);
-      }
     }
 
     let syncSubscribed = false;
+    const remoteStamps = {};
 
     async function fetchRemote() {
       if (!sb) return;
       // Same reasoning as the realtime handler's guard: don't let a merge
       // triggered by page-load/tab-focus overwrite localStorage mid-edit.
-      if (isEditingField()) return;
-      const keys = [CANDIDATES_KEY, SCRIPT_KEY, SEQUENCES_KEY];
-      const { data: rows, error } = await sb.from('hub_data').select('key, value').in('key', keys);
+      // (The very first load always runs: until it has, nothing can be saved.)
+      if (candidatesStamp !== null && isEditingField()) return;
+      if (candidatesSaving) return;
+      const { data: stamps, error: stampErr } = await sb.from('hub_data').select('key, updated_at').in('key', [CANDIDATES_KEY, SCRIPT_KEY, SEQUENCES_KEY]);
+      if (stampErr || !stamps) { setSyncDot(false); return; }
+      const keys = stamps.filter(x => remoteStamps[x.key] !== x.updated_at && !(x.key === CANDIDATES_KEY && x.updated_at === candidatesStamp)).map(x => x.key);
+      if (!keys.length) { setSyncDot(candidatesStamp !== null); return; }
+      const { data: rows, error } = await sb.from('hub_data').select('key, value, updated_at').in('key', keys);
       if (error || !rows) { setSyncDot(false); return; }
+      if (candidatesSaving || (candidatesStamp !== null && isEditingField())) return;
+      rows.forEach(x => { if (x.key !== CANDIDATES_KEY) remoteStamps[x.key] = x.updated_at; });
 
       for (const row of rows) {
         const remote = row.value;
         const local = localStorage.getItem(row.key);
         const isEmpty = remote === null || remote === undefined || (Array.isArray(remote) ? remote.length === 0 : remote === '');
         const hasLocal = local && local !== '[]' && local !== '';
+        if (row.key === CANDIDATES_KEY) { applyRemoteValue(row.key, remote, row.updated_at); continue; }
         if (isEmpty && hasLocal) {
           await sb.from('hub_data').upsert({ key: row.key, value: JSON.parse(local), updated_at: new Date().toISOString() });
         } else if (!isEmpty) {
@@ -4245,21 +4323,9 @@
       if (!syncSubscribed) {
         syncSubscribed = true;
         if (!sb) return;
-        sb.channel('dash_sync')
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'hub_data' }, payload => {
-            const { key, value } = payload.new || {};
-            if (!key) return;
-            // If this device is mid-edit (typing in any field, anywhere in
-            // the app) when an update arrives — from another device, or an
-            // echo of this device's own recent save — applying it immediately
-            // would overwrite whatever's being typed right now with a
-            // snapshot from a moment ago. Defer it: keep re-checking every
-            // 400ms until focus moves on, then apply the LATEST payload seen.
-            if (isEditingField()) { pendingRemoteUpdate = { key, value }; scheduleDeferredRemoteApply(); return; }
-            applyRemoteValue(key, value);
-            renderAll();
-          })
-          .subscribe(status => setSyncDot(status === 'SUBSCRIBED'));
+// The list (with CVs) is too big for Supabase live updates, so check
+        // for a newer version instead; the list downloads only if it changed.
+        setInterval(() => { if (!document.hidden) fetchRemote(); }, candidatesStamp === null ? 15000 : 30000);
       }
     }
 
