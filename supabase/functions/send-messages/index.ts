@@ -17,6 +17,8 @@ const reply = (b: unknown, status = 200) =>
   new Response(JSON.stringify(b), { status, headers: { ...cors, 'Content-Type': 'application/json' } });
 
 async function sendOne(id: string): Promise<{ ok: boolean; error?: string }> {
+  // Unconfigured: leave the row queued rather than burning it.
+  if (!SID || !TOKEN || !SERVICE) return { ok: false, error: 'Twilio is not connected yet' };
   // Claim first, so the browser and cron can never both send one row.
   const { data: row, error: claimErr } = await db.from('scheduled_messages')
     .update({ status: 'sending' }).eq('id', id).eq('status', 'pending').select().maybeSingle();
@@ -27,7 +29,6 @@ async function sendOne(id: string): Promise<{ ok: boolean; error?: string }> {
     return { ok: false, error };
   };
   if (Date.now() - new Date(row.scheduled_for).getTime() > MAX_LATE_MS) return fail('expired: too late to send');
-  if (!SID || !TOKEN || !SERVICE) return fail('Twilio is not configured');
   try {
     const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${SID}/Messages.json`, {
       method: 'POST',
