@@ -1686,6 +1686,18 @@
       clearTimeout(candidatesSaveTimer);
       candidatesSaveTimer = setTimeout(candidates_flushSave, 5000);
     }
+    // CV files go to their own table; the list keeps only a 'cv:<hash>' reference.
+    async function candidates_uploadCvs() {
+      for (const c of candidates_get().filter(x => (x.cvFile || '').startsWith('data:'))) {
+        const file = c.cvFile;
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(file));
+        const id = [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+        const { error } = await sb.from('mella_cvs').upsert({ id, data: file }, { onConflict: 'id', ignoreDuplicates: true });
+        if (error) throw new Error('CV upload: ' + error.message);
+        // The list may have been merged meanwhile; update whichever copy is current.
+        candidates_get().forEach(x => { if (x.cvFile === file) x.cvFile = 'cv:' + id; });
+      }
+    }
     async function candidates_flushSave() {
       clearTimeout(candidatesSaveTimer);
       candidatesSaveTimer = null;
@@ -1693,6 +1705,7 @@
       candidatesSaving = true;
       let problem = '', refresh = false;
       try {
+        await candidates_uploadCvs();
         for (let tries = 0; tries < 4; tries++) {
           if (candidatesStamp !== null) {
             const sent = candidatesDirty, snap = JSON.stringify(candidates_get());
@@ -2163,11 +2176,19 @@
     // new tab. Converts to a Blob + object URL first — more reliable across
     // browsers than navigating a raw data: URL directly, and it also sidesteps
     // the size limits some browsers place on data: URLs in the address bar.
-    function cv_viewFile(id) {
+    async function cv_viewFile(id) {
       const item = candidates_get().find(i => i.id === id);
       if (!item || !item.cvFile) return;
+      // Open the tab on the click itself, or browsers block it after the fetch.
+      const win = item.cvFile.startsWith('cv:') ? window.open('', '_blank') : null;
+      let file = item.cvFile;
+      if (file.startsWith('cv:')) {
+        const { data, error } = await sb.from('mella_cvs').select('data').eq('id', file.slice(3)).maybeSingle();
+        if (error || !data) { if (win) win.close(); showToast('⚠ Could not load this CV - try again'); return; }
+        file = data.data;
+      }
       try {
-        const [header, base64] = item.cvFile.split(',');
+        const [header, base64] = file.split(',');
         const mimeMatch = /data:([^;]+)/.exec(header);
         const mime = mimeMatch ? mimeMatch[1] : 'application/pdf';
         const binary = atob(base64);
@@ -2175,9 +2196,10 @@
         for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
         const blob = new Blob([bytes], { type: mime });
         const url = URL.createObjectURL(blob);
-        window.open(url, '_blank');
+        if (win) win.location.href = url; else window.open(url, '_blank');
         setTimeout(() => URL.revokeObjectURL(url), 60000);
       } catch (err) {
+        if (win) win.close();
         alert('Could not open this CV file.');
       }
     }
@@ -4318,11 +4340,29 @@
       renderAll();
     }
 
+    // Result of the daily check. Also warns if the check itself has stopped.
+    async function health_check() {
+      const { data, error } = await sb.from('hub_data').select('value').eq('key', 'mella_health').maybeSingle();
+      if (error || !data || !data.value) return;
+      const h = data.value, stale = Date.now() - new Date(h.checkedAt).getTime() > 26 * 3600000;
+      let el = document.getElementById('health-banner');
+      if (!stale && !(h.problems || []).length) { if (el) el.remove(); return; }
+      if (!el) {
+        el = document.createElement('div');
+        el.id = 'health-banner';
+        el.style.cssText = 'background:#b3261e;color:#fff;padding:10px 14px;font-weight:600;text-align:center';
+        document.getElementById('app-shell').prepend(el);
+      }
+      el.textContent = 'Text problem - tell Charles: ' + (stale ? 'the daily check has stopped running' : h.problems.join('; '));
+    }
+
     function initSync() {
       fetchRemote();
       if (!syncSubscribed) {
         syncSubscribed = true;
         if (!sb) return;
+        health_check();
+        setInterval(() => { if (!document.hidden) health_check(); }, 600000);
 // The list (with CVs) is too big for Supabase live updates, so check
         // for a newer version instead; the list downloads only if it changed.
         setInterval(() => { if (!document.hidden) fetchRemote(); }, candidatesStamp === null ? 15000 : 30000);

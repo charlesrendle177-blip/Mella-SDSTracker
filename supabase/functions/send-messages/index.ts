@@ -43,6 +43,50 @@ async function sendOne(id: string): Promise<{ ok: boolean; error?: string }> {
   } catch (e) { return fail(String(e)); }
 }
 
+// Daily check. Problems go to the app's banner and, if Twilio works, a text.
+async function health() {
+  const problems: string[] = [];
+  const auth = { Authorization: 'Basic ' + btoa(`${SID}:${TOKEN}`) };
+  const A = `https://api.twilio.com/2010-04-01/Accounts/${SID}`;
+  const { data: h, error } = await db.rpc('mella_health');
+  if (error || !h) problems.push('the database check failed');
+  else {
+    if (h.failed) problems.push(`${h.failed} text(s) failed in the last day`);
+    if (h.overdue) problems.push(`${h.overdue} text(s) overdue`);
+    if (h.stuck) problems.push(`${h.stuck} text(s) stuck while sending`);
+    if (!h.dispatch_ok) problems.push('the automatic schedule is not running');
+    if (h.missing_cvs) problems.push(`${h.missing_cvs} CV(s) missing`);
+  }
+  try {
+    const b = await fetch(`${A}/Balance.json`, { headers: auth });
+    if (!b.ok) problems.push(`Twilio login refused (${b.status})`);
+    else { const j = await b.json(); if (Number(j.balance) < 5) problems.push(`Twilio balance low: ${j.balance} ${j.currency}`); }
+    const since = new Date(Date.now() - 25 * 3600_000).toISOString();
+    const { data: sent } = await db.from('scheduled_messages').select('twilio_sid').eq('status', 'sent').gte('sent_at', since);
+    let undelivered = 0;
+    for (const m of sent ?? []) {
+      if (!m.twilio_sid) continue;
+      const r = await fetch(`${A}/Messages/${m.twilio_sid}.json`, { headers: auth });
+      if (r.ok && ['failed', 'undelivered'].includes((await r.json()).status)) undelivered++;
+    }
+    if (undelivered) problems.push(`${undelivered} text(s) not delivered`);
+  } catch { problems.push('Twilio could not be reached'); }
+  const now = new Date().toISOString();
+  const { error: saveErr } = await db.from('hub_data').upsert({ key: 'mella_health', value: { checkedAt: now, problems }, updated_at: now });
+  let alerted = false;
+  const to = Deno.env.get('ALERT_NUMBER');
+  if (problems.length && to) {
+    try {
+      const r = await fetch(`${A}/Messages.json`, {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ To: to, MessagingServiceSid: SERVICE, Body: 'Mella tracker problem: ' + problems.join('; ') }),
+      });
+      alerted = r.ok;
+    } catch { /* the banner still shows it */ }
+  }
+  return { ok: !saveErr, problems, alerted };
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
   const body = await req.json().catch(() => ({}));
@@ -65,6 +109,11 @@ Deno.serve(async (req) => {
     let sent = 0;
     for (const r of rows ?? []) if ((await sendOne(r.id)).ok) sent++;
     return reply({ ok: true, due: rows?.length ?? 0, sent });
+  }
+  if (body.mode === 'health') {
+    const { data: ok } = await db.rpc('mella_cron_ok', { candidate: req.headers.get('x-cron-secret') ?? '' });
+    if (ok !== true) return reply({ ok: false, error: 'forbidden' }, 403);
+    return reply(await health());
   }
   return reply({ ok: false, error: 'unknown mode' }, 400);
 });
